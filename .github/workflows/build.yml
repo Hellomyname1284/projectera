@@ -1,0 +1,169 @@
+# .github/workflows/build.yml
+name: Build Inject Sign IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    env:
+      BUNDLE_ID: com.chairentertainment.Fortnite
+      GDRIVE_FILE_ID: 17lcebM8lZ5Izb-mfSHfli6YcarJjjX62
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Decode cert and provision
+        run: |
+          set -e
+          echo "${{ secrets.CERT_P12_BASE64 }}" | base64 --decode > cert.p12
+          echo "${{ secrets.MOBILEPROVISION_BASE64 }}" | base64 --decode > app.mobileprovision
+          ls -lh cert.p12 app.mobileprovision
+
+      - name: Install tools
+        run: |
+          set -e
+          brew install ldid zsign gdown
+          gh repo clone tyilo/insert_dylib
+          sudo mkdir -p /usr/local/bin
+          sudo clang insert_dylib/insert_dylib/main.c \
+            -o /usr/local/bin/insert_dylib \
+            -framework CoreFoundation \
+            -lz
+          sudo chmod +x /usr/local/bin/insert_dylib
+          insert_dylib --help | head -3 || true
+
+      - name: Download IPA from Google Drive
+        run: |
+          set -e
+          gdown "${GDRIVE_FILE_ID}" -O ProjectEra.ipa
+          file ProjectEra.ipa
+          ls -lh ProjectEra.ipa
+          if file ProjectEra.ipa | grep -qE 'HTML|ASCII'; then
+            echo "ERROR: gdown returned HTML, not a zip — file is quota-locked or private"
+            head -c 500 ProjectEra.ipa
+            exit 1
+          fi
+
+      - name: Sanity check sources
+        run: |
+          set -e
+          for f in hook.mm scan.mm dump_offsets.mm config.h features.h mem.h math.h ui.h; do
+            if [ ! -f "$f" ]; then echo "MISSING: $f"; exit 1; fi
+            echo "ok: $f ($(wc -l < "$f") lines)"
+          done
+
+      - name: Build dylib
+        run: |
+          set -e
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "SDK = $SDK"
+          xcrun --sdk iphoneos clang --version | head -1
+
+          clang++ \
+            -target arm64-apple-ios12.0 \
+            -isysroot "$SDK" \
+            -std=c++17 \
+            -fobjc-arc \
+            -shared \
+            -fPIC \
+            -O2 \
+            -DNDEBUG \
+            -framework UIKit \
+            -framework Foundation \
+            -framework CoreGraphics \
+            -framework QuartzCore \
+            -o FornitemaresCht.dylib \
+            hook.mm scan.mm dump_offsets.mm
+
+          install_name_tool \
+            -id @executable_path/Frameworks/FornitemaresCht.dylib \
+            FornitemaresCht.dylib
+
+          ldid -S FornitemaresCht.dylib
+          file FornitemaresCht.dylib
+          otool -L FornitemaresCht.dylib || true
+          ls -lh FornitemaresCht.dylib
+
+      - name: Unpack IPA
+        run: |
+          set -e
+          cp ProjectEra.ipa ProjectEra.zip
+          unzip -q ProjectEra.zip -d ipa_work
+          echo "App bundle:"
+          ls ipa_work/Payload/
+          APP_PATH=$(find ipa_work/Payload -maxdepth 1 -name "*.app" | head -1)
+          echo "APP_PATH=$APP_PATH"
+          ls "$APP_PATH" | head -30
+
+      - name: Inject dylib
+        run: |
+          set -e
+          APP_PATH=$(find ipa_work/Payload -maxdepth 1 -name "*.app" | head -1)
+          echo "Injecting into: $APP_PATH"
+          mkdir -p "$APP_PATH/Frameworks"
+          cp FornitemaresCht.dylib "$APP_PATH/Frameworks/"
+
+          BIN="$APP_PATH/FortniteClient"
+          if [ ! -f "$BIN" ]; then
+            echo "FortniteClient binary not found, listing candidates:"
+            ls "$APP_PATH" | grep -iE 'fortnite|client' || true
+            exit 1
+          fi
+
+          insert_dylib \
+            --all-yes \
+            --strip-codesig \
+            --inplace \
+            "@executable_path/Frameworks/FornitemaresCht.dylib" \
+            "$BIN"
+
+          otool -L "$BIN" | grep Fornitemares || echo "WARN: dylib not in load commands"
+
+      - name: Repack IPA
+        run: |
+          set -e
+          rm -f ProjectEra_patched.ipa
+          cd ipa_work
+          zip -qr ../ProjectEra_patched.ipa Payload
+          cd ..
+          ls -lh ProjectEra_patched.ipa
+          unzip -l ProjectEra_patched.ipa | grep -E 'FornitemaresCht|FortniteClient' | head -5
+
+      - name: Sign IPA
+        run: |
+          set -e
+          zsign \
+            -k cert.p12 \
+            -m app.mobileprovision \
+            -p "${{ secrets.CERT_PASSWORD }}" \
+            -o ProjectEra_signed.ipa \
+            ProjectEra_patched.ipa
+          ls -lh ProjectEra_signed.ipa
+
+      - name: Verify signed IPA
+        run: |
+          set -e
+          unzip -l ProjectEra_signed.ipa | grep -E 'FornitemaresCht|embedded.mobileprovision|FortniteClient' | head -10
+
+      - name: Upload signed IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProjectEra-Fortnitemares-signed
+          path: ProjectEra_signed.ipa
+          retention-days: 30
+
+      - name: Upload dylib (debug)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FornitemaresCht-dylib
+          path: FornitemaresCht.dylib
+          retention-days: 7
